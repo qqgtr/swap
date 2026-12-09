@@ -5,7 +5,7 @@ set -uo pipefail
 # ==========================================
 # Linux 一键配置/卸载 ZRAM 与 Swap 脚本
 # 自动识别内存大小并进行最优配置
-# 支持交互菜单、自动模式与命令行参数
+# 支持交互菜单、自动模式、命令行参数、配置外置与预演
 # ==========================================
 
 SWAP_FILE="/swapfile"
@@ -17,6 +17,17 @@ ZRAM_STATE_FILE="/var/run/zram_dev_name"
 FSTAB_BACKUP_PREFIX="/etc/fstab.bak."
 BBR_SYSCTL_CONF="/etc/sysctl.d/99-bbr.conf"
 BBR_MODULES_CONF="/etc/modules-load.d/tcp_bbr.conf"
+CONFIG_FILE="/etc/swap-zram.conf"
+SYSCTL_BACKUP="/etc/swap-zram.sysctl.bak"
+
+# 运行状态
+DRY_RUN=false
+CONFIG_LOADED=false
+CFG_ZRAM_MB=""
+CFG_SWAP_MB=""
+CFG_SWAPPINESS=""
+CFG_PAGE_CLUSTER=""
+CFG_VFS_CACHE_PRESSURE=""
 
 # ==========================================
 # 通用辅助函数
@@ -30,6 +41,48 @@ require_cmd() {
     local cmd
     for cmd in "$@"; do
         command -v "$cmd" >/dev/null 2>&1 || die "缺少必要命令: ${cmd}，请先安装后再运行。"
+    done
+}
+
+# ---------- 预演（dry-run）执行包装 ----------
+# 简单命令：直接传参，避免 eval 注入
+run() {
+    if $DRY_RUN; then
+        info "  [预演] $*"
+        return 0
+    fi
+    "$@"
+}
+
+# 带 shell 语法（重定向）的命令字符串
+run_sh() {
+    if $DRY_RUN; then
+        info "  [预演] $*"
+        return 0
+    fi
+    eval "$*"
+}
+
+# 写文件：从 stdin 读入；预演时打印提示并丢弃内容
+write_file() {
+    local path="$1"
+    if $DRY_RUN; then
+        info "  [预演] 写入文件: $path"
+        cat > /dev/null
+        return 0
+    fi
+    cat > "$path"
+}
+
+# 删除文件（可多个）
+remove_file() {
+    local target
+    for target in "$@"; do
+        if $DRY_RUN; then
+            info "  [预演] 删除: $target"
+        else
+            rm -f "$target"
+        fi
     done
 }
 
@@ -86,6 +139,99 @@ mb_to_gb_display() {
     awk -v m="$mb" 'BEGIN { printf "%.1f", m/1024 }'
 }
 
+# 字节数转人类可读 GB
+format_bytes_gb() {
+    local b="$1"
+    if [[ "$b" =~ ^[0-9]+$ ]]; then
+        awk -v b="$b" 'BEGIN { printf "%.2f GB", b/1024/1024/1024 }'
+    else
+        printf '%s' "$b"
+    fi
+}
+
+# ---------- 配置外置 ----------
+load_config() {
+    CONFIG_LOADED=false
+    CFG_ZRAM_MB=""
+    CFG_SWAP_MB=""
+    CFG_SWAPPINESS=""
+    CFG_PAGE_CLUSTER=""
+    CFG_VFS_CACHE_PRESSURE=""
+    [ -f "$CONFIG_FILE" ] || return 0
+
+    local line key value
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        case "$line" in ''|\#*) continue ;; esac
+        key="${line%%=*}"
+        value="${line#*=}"
+        key="$(printf '%s' "$key" | tr -d '[:space:]')"
+        value="$(printf '%s' "$value" | tr -d '[:space:]')"
+        value="${value%%#*}"
+        case "$key" in
+            ZRAM_MB)             [[ "$value" =~ ^[0-9]+$ ]] && CFG_ZRAM_MB=$value ;;
+            SWAP_MB)             [[ "$value" =~ ^[0-9]+$ ]] && CFG_SWAP_MB=$value ;;
+            SWAPPINESS)          [[ "$value" =~ ^[0-9]+$ ]] && CFG_SWAPPINESS=$value ;;
+            PAGE_CLUSTER)        [[ "$value" =~ ^[0-9]+$ ]] && CFG_PAGE_CLUSTER=$value ;;
+            VFS_CACHE_PRESSURE)  [[ "$value" =~ ^[0-9]+$ ]] && CFG_VFS_CACHE_PRESSURE=$value ;;
+        esac
+    done < "$CONFIG_FILE"
+    CONFIG_LOADED=true
+    info "✅ 已加载配置文件: ${CONFIG_FILE}"
+}
+
+save_config() {
+    info "⏳ 保存配置到 ${CONFIG_FILE}..."
+    cat <<EOF | write_file "$CONFIG_FILE"
+# Linux ZRAM + Swap 配置文件
+# 由 setup_swap_zram.sh 生成，可手动编辑；单位：MB
+ZRAM_MB=${ZRAM_MB}
+SWAP_MB=${SWAP_MB}
+SWAPPINESS=${SYSCTL_SWAPPINESS}
+PAGE_CLUSTER=${SYSCTL_PAGE_CLUSTER}
+VFS_CACHE_PRESSURE=${SYSCTL_VFS_CACHE_PRESSURE}
+EOF
+    if ! $DRY_RUN; then
+        chmod 644 "$CONFIG_FILE" || warn "设置 ${CONFIG_FILE} 权限失败。"
+    fi
+}
+
+# ---------- sysctl 原始值备份与恢复 ----------
+backup_original_sysctl() {
+    [ -f "$SYSCTL_BACKUP" ] && return 0
+    local swappiness page_cluster vfs_cache_pressure
+    swappiness=$(sysctl -n vm.swappiness 2>/dev/null || echo "60")
+    page_cluster=$(sysctl -n vm.page-cluster 2>/dev/null || echo "3")
+    vfs_cache_pressure=$(sysctl -n vm.vfs_cache_pressure 2>/dev/null || echo "100")
+    info "⏳ 备份原始内核参数到 ${SYSCTL_BACKUP}..."
+    cat <<EOF | write_file "$SYSCTL_BACKUP"
+# 安装前的原始内核参数，卸载时用于恢复
+vm.swappiness=${swappiness}
+vm.page-cluster=${page_cluster}
+vm.vfs_cache_pressure=${vfs_cache_pressure}
+EOF
+}
+
+restore_sysctl() {
+    if [ ! -f "$SYSCTL_BACKUP" ]; then
+        warn "未找到 sysctl 备份 ${SYSCTL_BACKUP}，跳过恢复。"
+        return 0
+    fi
+    info "⏳ 恢复原始内核参数..."
+    local line key value
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in ''|\#*) continue ;; esac
+        key="${line%%=*}"
+        value="${line#*=}"
+        if $DRY_RUN; then
+            info "  [预演] sysctl -w ${key}=${value}"
+        else
+            sysctl -w "${key}=${value}" >/dev/null 2>&1 || warn "恢复 ${key} 失败。"
+        fi
+    done < "$SYSCTL_BACKUP"
+    remove_file "$SYSCTL_BACKUP"
+}
+
 usage() {
     cat <<'EOF'
 用法: bash setup_swap_zram.sh [选项]
@@ -93,16 +239,23 @@ usage() {
 不带参数运行时显示交互菜单。
 
 选项:
-  --auto        自动模式，按推荐值一键配置
+  --auto        自动模式，按推荐值（或配置文件）一键配置
   --verify      检查当前 ZRAM 与 Swap 状态
+  --status      实时状态面板（压缩率、使用率、BBR 等）
   --uninstall   卸载所有 ZRAM 与 Swap 配置
   --bbr         开启 BBR 网络加速
   --no-bbr      关闭 BBR，恢复默认拥塞控制
+  --dry-run     预演模式：只打印将要执行的操作，不实际改动系统
   -y, --yes     与 --uninstall 配合使用，跳过确认提示
   -h, --help    显示本帮助
 
+配置文件: /etc/swap-zram.conf（安装后生成，可手动编辑）
+原始内核参数备份: /etc/swap-zram.sysctl.bak（卸载时自动恢复）
+
 示例:
   sudo bash setup_swap_zram.sh --auto
+  sudo bash setup_swap_zram.sh --status
+  sudo bash setup_swap_zram.sh --auto --dry-run
   sudo bash setup_swap_zram.sh --verify
   sudo bash setup_swap_zram.sh --bbr
   sudo bash setup_swap_zram.sh --no-bbr
@@ -113,6 +266,10 @@ EOF
 # 备份 fstab，便于误操作后回滚
 backup_fstab() {
     local backup="${FSTAB_BACKUP_PREFIX}$(date +%Y%m%d%H%M%S)"
+    if $DRY_RUN; then
+        info "  [预演] 备份 /etc/fstab -> ${backup}"
+        return 0
+    fi
     if cp -a /etc/fstab "$backup" 2>/dev/null; then
         info "🛡️  已备份 /etc/fstab -> ${backup}"
     else
@@ -123,20 +280,23 @@ backup_fstab() {
 # 确保文件以换行结尾，避免追加时粘到上一行
 ensure_trailing_newline() {
     local target="$1"
+    if $DRY_RUN; then return 0; fi
     if [ -s "$target" ] && [ "$(tail -c 1 "$target" | wc -l)" -eq 0 ]; then
         printf '\n' >> "$target"
     fi
 }
 
 # 安全删除 fstab 中指定设备的 swap 条目
-# 使用字段精确匹配，不受路径中正则字符影响，也能处理行首空白
 safe_fstab_remove() {
     local swap_path="$1"
     local fstab_file="$2"
     local tmp_file="${fstab_file}.tmp.$$"
+    if $DRY_RUN; then
+        info "  [预演] 从 ${fstab_file} 移除 ${swap_path} 的 swap 条目"
+        return 0
+    fi
     awk -v path="$swap_path" '$1 == path && $3 == "swap" { next } { print }' \
         "$fstab_file" > "$tmp_file" || die "处理 ${fstab_file} 失败。"
-    # 保留原文件权限与 inode，避免直接 mv 改变属性
     cat "$tmp_file" > "$fstab_file" || die "写回 ${fstab_file} 失败。"
     rm -f "$tmp_file"
 }
@@ -146,6 +306,10 @@ safe_fstab_update() {
     local swap_path="$1"
     local new_entry="$2"
     local fstab_file="$3"
+    if $DRY_RUN; then
+        info "  [预演] 更新 ${fstab_file}: ${new_entry}"
+        return 0
+    fi
     if awk -v path="$swap_path" '$1 == path && $3 == "swap" { found=1 } END { exit !found }' "$fstab_file"; then
         safe_fstab_remove "$swap_path" "$fstab_file"
     fi
@@ -163,11 +327,18 @@ detect_memory_mb() {
     printf '%s' "$mem"
 }
 
-# 按内存大小给出推荐值（GB 整数档位）
+# 按内存大小给出推荐值（GB 整数档位；配置文件优先）
 recommend_sizes() {
     TOTAL_MEM_MB=$(detect_memory_mb)
     local mem_gb=$(((TOTAL_MEM_MB + 1023) / 1024))
     info "✅ 检测到物理内存: ${TOTAL_MEM_MB} MB（约 ${mem_gb} GB）"
+
+    if [ -n "$CFG_ZRAM_MB" ] && [ -n "$CFG_SWAP_MB" ]; then
+        DEFAULT_ZRAM_MB=$CFG_ZRAM_MB
+        DEFAULT_SWAP_MB=$CFG_SWAP_MB
+        info "✅ 使用配置文件中的大小: ZRAM $(mb_to_gb_display "$DEFAULT_ZRAM_MB") GB / Swap $(mb_to_gb_display "$DEFAULT_SWAP_MB") GB"
+        return 0
+    fi
 
     # ZRAM = 内存一半，向上取整到整 GB
     DEFAULT_ZRAM_MB=$(round_up_gb_mb $((TOTAL_MEM_MB / 2)))
@@ -188,7 +359,6 @@ recommend_sizes() {
 }
 
 # 从 /proc/swaps 中列出 ZRAM 交换设备
-# 返回 0 表示至少有一个 ZRAM 设备正在作为 swap 使用
 zram_swap_summary() {
     local found=0
     local dev type size used prio size_gb used_gb algo
@@ -224,8 +394,7 @@ bbr_available() {
     if printf '%s' "$list" | tr ' ' '\n' | grep -qx bbr; then
         return 0
     fi
-    # 尝试加载 tcp_bbr 模块后再检测
-    modprobe tcp_bbr 2>/dev/null || true
+    run modprobe tcp_bbr 2>/dev/null || true
     list=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null \
         || cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || true)
     printf '%s' "$list" | tr ' ' '\n' | grep -qx bbr
@@ -241,16 +410,25 @@ enable_bbr() {
         die "当前内核不支持 BBR（需 Linux 4.9+ 且包含 tcp_bbr 模块）。"
     fi
 
-    mkdir -p /etc/modules-load.d || die "创建 /etc/modules-load.d 失败。"
-    printf 'tcp_bbr\n' > "$BBR_MODULES_CONF" || die "写入 ${BBR_MODULES_CONF} 失败。"
+    if $DRY_RUN; then
+        info "  [预演] 创建目录: /etc/modules-load.d"
+    else
+        mkdir -p /etc/modules-load.d || die "创建 /etc/modules-load.d 失败。"
+    fi
+    printf 'tcp_bbr\n' | write_file "$BBR_MODULES_CONF"
 
-    cat > "$BBR_SYSCTL_CONF" <<EOF
+    cat <<EOF | write_file "$BBR_SYSCTL_CONF"
 # 开启 BBR 拥塞控制（由 setup_swap_zram.sh 生成）
 net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
 EOF
 
-    modprobe tcp_bbr 2>/dev/null || true
+    run modprobe tcp_bbr 2>/dev/null || true
+    if $DRY_RUN; then
+        info "  [预演] sysctl -p ${BBR_SYSCTL_CONF}"
+        info "  [预演] BBR 开启流程结束"
+        return 0
+    fi
     if ! sysctl -p "$BBR_SYSCTL_CONF" >/dev/null 2>&1; then
         warn "应用 BBR sysctl 参数失败，请检查 ${BBR_SYSCTL_CONF}。"
     fi
@@ -264,7 +442,6 @@ EOF
     else
         die "BBR 开启失败，当前拥塞控制为 '${current}'。请检查内核与权限。"
     fi
-    exit 0
 }
 
 disable_bbr() {
@@ -273,7 +450,13 @@ disable_bbr() {
     info "  关闭 BBR 网络加速"
     info "=========================================="
 
-    rm -f "$BBR_SYSCTL_CONF" "$BBR_MODULES_CONF"
+    remove_file "$BBR_SYSCTL_CONF" "$BBR_MODULES_CONF"
+    if $DRY_RUN; then
+        info "  [预演] sysctl -w net.ipv4.tcp_congestion_control=cubic"
+        info "  [预演] sysctl -w net.core.default_qdisc=fq_codel"
+        info "  [预演] sysctl --system"
+        return 0
+    fi
     sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || warn "恢复拥塞控制失败，请手动检查。"
     sysctl -w net.core.default_qdisc=fq_codel >/dev/null 2>&1 || warn "恢复队列规则失败，请手动检查。"
     sysctl --system >/dev/null 2>&1 || true
@@ -286,7 +469,6 @@ disable_bbr() {
     else
         warn "BBR 仍显示为当前拥塞控制，可能需要重启网络或系统。"
     fi
-    exit 0
 }
 
 bbr_status_line() {
@@ -301,74 +483,92 @@ bbr_status_line() {
 }
 
 # ==========================================
-# 命令行参数解析
+# 实时状态面板
 # ==========================================
-ACTION=""
-ASSUME_YES=false
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        --auto)      ACTION=1 ;;
-        --verify)    ACTION=3 ;;
-        --uninstall) ACTION=4 ;;
-        --bbr)       ACTION=5 ;;
-        --no-bbr)    ACTION=6 ;;
-        -y|--yes)    ASSUME_YES=true ;;
-        -h|--help)   usage; exit 0 ;;
-        *)
-            error "未知参数: $1"
-            usage >&2
-            exit 1
-            ;;
-    esac
-    shift
-done
+status_panel() {
+    info ""
+    info "=========================================="
+    info "  实时状态面板"
+    info "=========================================="
 
-# ==========================================
-# 运行环境预检
-# ==========================================
-require_cmd awk grep tail wc dd mkswap swapon swapoff sysctl systemctl modprobe free chmod cat date cp stat mkdir tr
+    info ""
+    info "▶ 内存"
+    free -h | sed 's/^/  /'
 
-if [ "$EUID" -ne 0 ]; then
-    die "请使用 root 用户或 sudo 运行此脚本。"
-fi
-
-if [ ! -d /run/systemd/system ]; then
-    die "未检测到 Systemd，此脚本仅支持 Systemd 系统。不支持 OpenVZ/LXC 容器、SysVinit 或 Upstart。"
-fi
-
-# 判断内核是否支持 ZRAM：模块已加载 / 设备节点存在 / modprobe 可加载
-ZRAM_SUPPORTED=false
-if grep -qw zram /proc/modules 2>/dev/null; then
-    ZRAM_SUPPORTED=true
-elif [ -e /dev/zram0 ] || [ -d /sys/block/zram0 ]; then
-    ZRAM_SUPPORTED=true
-elif modprobe --dry-run zram >/dev/null 2>&1; then
-    ZRAM_SUPPORTED=true
-fi
-if ! $ZRAM_SUPPORTED; then
-    die "内核不支持 zram 模块，或当前环境不允许加载。"
-fi
-
-# zramctl 可选，但需确认支持 --find，否则走 sysfs 备用方案
-ZRAMCTL_AVAILABLE=false
-ZRAMCTL_FIND=false
-if command -v zramctl >/dev/null 2>&1; then
-    ZRAMCTL_AVAILABLE=true
-    ZRAM_HELP=$(zramctl --help 2>&1 || true)
-    if printf '%s\n' "$ZRAM_HELP" | grep -q -- '--find'; then
-        ZRAMCTL_FIND=true
+    info ""
+    info "▶ ZRAM 压缩交换"
+    local zram_found=false name algo disksize data compr streams ratio
+    local zram_cols="NAME,ALGORITHM,DISKSIZE,DATA,COMPR,STREAMS"
+    if $ZRAMCTL_AVAILABLE; then
+        while read -r name algo disksize data compr streams; do
+            [ -z "$name" ] && continue
+            zram_found=true
+            ratio="N/A"
+            if $ZRAMCTL_BYTES && [[ "$data" =~ ^[0-9]+$ ]] && [[ "$compr" =~ ^[0-9]+$ ]] && [ "$compr" -gt 0 ]; then
+                ratio=$(awk -v d="$data" -v c="$compr" 'BEGIN { printf "%.1f", d/c }')
+                info "  ✅ ${name} | 算法: ${algo} | 磁盘大小: $(format_bytes_gb "$disksize") | 原始: $(format_bytes_gb "$data") | 压缩后: $(format_bytes_gb "$compr") | 压缩比: ${ratio}x | 流: ${streams}"
+            else
+                info "  ✅ ${name} | 算法: ${algo} | 大小: ${disksize} | 数据: ${data} | 压缩后: ${compr} | 流: ${streams} | 压缩比: ${ratio}"
+            fi
+        done < <(zramctl --noheadings $ZRAMCTL_BYTES_OPT -o "$zram_cols" 2>/dev/null)
     fi
-fi
-if $ZRAMCTL_AVAILABLE && ! $ZRAMCTL_FIND; then
-    warn "当前 zramctl 不支持 --find，将使用 sysfs 备用方案。"
-fi
+    if ! $zram_found; then
+        if swapon --show 2>/dev/null | grep -q zram; then
+            info "  ✅ ZRAM 已启用（通过 swapon，未安装 zramctl）"
+        else
+            info "  ❌ 未检测到 ZRAM 交换设备"
+        fi
+    fi
 
-# 检测 dd 是否支持 status=progress
-if dd if=/dev/zero of=/dev/null bs=1M count=0 status=progress >/dev/null 2>&1; then
-    DD_PROGRESS=true
-else
-    DD_PROGRESS=false
-fi
+    info ""
+    info "▶ 磁盘 Swap 文件"
+    if grep -qF "$SWAP_FILE" /proc/swaps 2>/dev/null; then
+        local swap_info size_gb used_gb pct
+        swap_info=$(grep -F "$SWAP_FILE" /proc/swaps 2>/dev/null)
+        size_gb=$(printf '%s\n' "$swap_info" | awk '{printf "%.2f", $3/1024/1024}')
+        used_gb=$(printf '%s\n' "$swap_info" | awk '{printf "%.2f", $4/1024/1024}')
+        pct=$(printf '%s\n' "$swap_info" | awk '{if ($3>0) printf "%.1f", $4/$3*100; else printf "0.0"}')
+        info "  ✅ ${SWAP_FILE} - 大小: ${size_gb} GB | 已用: ${used_gb} GB (${pct}%)"
+    else
+        info "  ❌ ${SWAP_FILE} 未启用"
+    fi
+
+    info ""
+    info "▶ 内核交换参数"
+    local key
+    for key in vm.swappiness vm.page-cluster vm.vfs_cache_pressure; do
+        info "  ${key} = $(sysctl -n "$key" 2>/dev/null || echo "未知")"
+    done
+
+    info ""
+    info "▶ BBR 网络加速"
+    bbr_status_line
+
+    info ""
+    info "▶ ZRAM 开机自启服务"
+    if systemctl is-enabled zram-auto.service >/dev/null 2>&1; then
+        local state
+        state=$(systemctl is-active zram-auto.service 2>/dev/null || echo "未知")
+        info "  ✅ 已启用 | 当前状态: ${state}"
+    else
+        info "  ❌ 未启用"
+    fi
+
+    info ""
+    info "▶ 配置文件"
+    if [ -f "$CONFIG_FILE" ]; then
+        info "  ✅ ${CONFIG_FILE}"
+        grep -v '^#' "$CONFIG_FILE" 2>/dev/null | grep -v '^$' | sed 's/^/     /'
+    else
+        info "  ℹ️  未找到 ${CONFIG_FILE}（当前使用推荐值）"
+    fi
+
+    info ""
+    info "=========================================="
+    if $DRY_RUN; then
+        warn "预演模式：以上为只读信息，未做任何改动。"
+    fi
+}
 
 # ==========================================
 # 卸载函数
@@ -379,83 +579,75 @@ uninstall() {
     info "  开始卸载 ZRAM 和 Swap 配置"
     info "=========================================="
 
-    # 1. 停止并禁用 ZRAM 服务（无论是否 enabled，先尝试 stop）
     info "⏳ 停止并禁用 zram-auto.service..."
-    systemctl stop zram-auto.service 2>/dev/null || true
-    systemctl disable zram-auto.service 2>/dev/null || true
+    run systemctl stop zram-auto.service 2>/dev/null || true
+    run systemctl disable zram-auto.service 2>/dev/null || true
 
-    # 2. 关闭所有 ZRAM 交换设备
     info "⏳ 关闭 ZRAM 设备..."
     if $ZRAMCTL_AVAILABLE; then
         local dev
         for dev in $(zramctl --noheadings -o NAME 2>/dev/null); do
-            swapoff "/dev/${dev}" 2>/dev/null || true
-            zramctl --reset "/dev/${dev}" 2>/dev/null || true
+            run swapoff "/dev/${dev}" 2>/dev/null || true
+            run zramctl --reset "/dev/${dev}" 2>/dev/null || true
         done
     fi
-    # 兼容 sysfs 设备与未安装 zramctl 的情况
     while read -r dev type size used prio; do
         case "$dev" in
             /dev/zram*)
-                swapoff "$dev" 2>/dev/null || true
+                run swapoff "$dev" 2>/dev/null || true
                 local devname
                 devname=$(basename "$dev")
-                echo 1 > "/sys/block/${devname}/reset" 2>/dev/null || true
+                run_sh "echo 1 > \"/sys/block/${devname}/reset\" 2>/dev/null" || true
                 ;;
         esac
     done < <(tail -n +2 /proc/swaps 2>/dev/null)
 
-    # 3. 删除 Systemd 服务与辅助脚本
-    if [ -f "$ZRAM_SERVICE" ]; then
-        info "🗑️ 删除 ${ZRAM_SERVICE}..."
-        rm -f "$ZRAM_SERVICE"
-    fi
-    if [ -f "$ZRAM_START" ]; then
-        info "🗑️ 删除 ${ZRAM_START}..."
-        rm -f "$ZRAM_START"
-    fi
-    if [ -f "$ZRAM_STOP" ]; then
-        info "🗑️ 删除 ${ZRAM_STOP}..."
-        rm -f "$ZRAM_STOP"
-    fi
+    [ -f "$ZRAM_SERVICE" ] && { info "🗑️ 删除 ${ZRAM_SERVICE}..."; remove_file "$ZRAM_SERVICE"; }
+    [ -f "$ZRAM_START" ] && { info "🗑️ 删除 ${ZRAM_START}..."; remove_file "$ZRAM_START"; }
+    [ -f "$ZRAM_STOP" ] && { info "🗑️ 删除 ${ZRAM_STOP}..."; remove_file "$ZRAM_STOP"; }
 
-    # 4. 清理运行时记录（兼容新旧路径）
-    rm -f "$ZRAM_STATE_FILE" /run/zram_dev_name 2>/dev/null || true
+    remove_file "$ZRAM_STATE_FILE" /run/zram_dev_name
 
-    # 5. 关闭并删除磁盘 Swap 文件
     if grep -qF "$SWAP_FILE" /proc/swaps 2>/dev/null; then
         info "⏳ 关闭磁盘 Swap..."
-        swapoff "$SWAP_FILE" 2>/dev/null || warn "关闭 ${SWAP_FILE} 失败，请检查是否被占用。"
+        run swapoff "$SWAP_FILE" 2>/dev/null || warn "关闭 ${SWAP_FILE} 失败，请检查是否被占用。"
     fi
-    if [ -f "$SWAP_FILE" ]; then
+    if [ -f "$SWAP_FILE" ] || $DRY_RUN; then
         info "🗑️ 删除 ${SWAP_FILE}..."
-        rm -f "$SWAP_FILE"
+        remove_file "$SWAP_FILE"
     fi
 
-    # 6. 从 fstab 移除条目（先备份）
     if awk -v path="$SWAP_FILE" '$1 == path && $3 == "swap" { found=1 } END { exit !found }' /etc/fstab 2>/dev/null; then
         info "🗑️ 从 /etc/fstab 移除 Swap 条目..."
         backup_fstab
         safe_fstab_remove "$SWAP_FILE" /etc/fstab
     fi
 
-    # 7. 删除 sysctl 配置
-    if [ -f "$SYSCTL_CONF" ]; then
+    if [ -f "$SYSCTL_CONF" ] || $DRY_RUN; then
         info "🗑️ 删除 ${SYSCTL_CONF}..."
-        rm -f "$SYSCTL_CONF"
+        remove_file "$SYSCTL_CONF"
+    fi
+    restore_sysctl
+
+    if [ -f "$CONFIG_FILE" ] || $DRY_RUN; then
+        info "🗑️ 删除配置文件 ${CONFIG_FILE}..."
+        remove_file "$CONFIG_FILE"
     fi
 
-    systemctl daemon-reload 2>/dev/null || true
+    run systemctl daemon-reload 2>/dev/null || true
 
     info ""
     info "=========================================="
-    info "✅ 卸载完成！所有 ZRAM 和 Swap 配置已移除。"
+    info "✅ 卸载完成！ZRAM、Swap 配置及相关内核参数已恢复。"
     info "=========================================="
-    info "💡 提示: 如需立即恢复默认内核参数，可执行: sysctl --system"
+    if $DRY_RUN; then
+        warn "预演模式：以上操作均未实际执行。"
+    else
+        info "💡 提示: BBR 为独立功能，如需关闭请执行: sudo bash $0 --no-bbr"
+    fi
     info ""
     swapon --show 2>/dev/null || info "当前无已启用的 Swap。"
     info ""
-    exit 0
 }
 
 # ==========================================
@@ -468,7 +660,6 @@ verify() {
     info "  验证 ZRAM 和 Swap 配置状态"
     info "=========================================="
 
-    # 1. 磁盘 Swap 文件
     info ""
     info "▶ 磁盘 Swap 文件"
     if grep -qF "$SWAP_FILE" /proc/swaps 2>/dev/null; then
@@ -482,7 +673,6 @@ verify() {
         FAIL=$((FAIL + 1))
     fi
 
-    # 2. ZRAM
     info ""
     info "▶ ZRAM 压缩交换"
     if zram_swap_summary; then
@@ -492,7 +682,6 @@ verify() {
         FAIL=$((FAIL + 1))
     fi
 
-    # 3. Systemd 服务
     info ""
     info "▶ ZRAM 开机自启服务"
     if systemctl is-enabled zram-auto.service >/dev/null 2>&1; then
@@ -510,11 +699,10 @@ verify() {
         FAIL=$((FAIL + 1))
     fi
 
-    # 4. sysctl 参数
     info ""
     info "▶ 内核交换参数"
     local param key expected current total=0 ok=0
-    for param in "vm.swappiness=100" "vm.page-cluster=0" "vm.vfs_cache_pressure=50"; do
+    for param in "vm.swappiness=${SYSCTL_SWAPPINESS}" "vm.page-cluster=${SYSCTL_PAGE_CLUSTER}" "vm.vfs_cache_pressure=${SYSCTL_VFS_CACHE_PRESSURE}"; do
         key="${param%%=*}"
         expected="${param#*=}"
         current=$(sysctl -n "$key" 2>/dev/null || true)
@@ -532,12 +720,10 @@ verify() {
         FAIL=$((FAIL + 1))
     fi
 
-    # 5. BBR 状态（仅展示，不计入通过/失败）
     info ""
     info "▶ BBR 网络加速"
     bbr_status_line
 
-    # 6. Swap 总览
     info ""
     info "▶ Swap 总览"
     local total_swap used_swap
@@ -565,6 +751,93 @@ verify() {
 }
 
 # ==========================================
+# 命令行参数解析
+# ==========================================
+ACTION=""
+ASSUME_YES=false
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --auto)      ACTION=1 ;;
+        --verify)    ACTION=3 ;;
+        --uninstall) ACTION=4 ;;
+        --bbr)       ACTION=5 ;;
+        --no-bbr)    ACTION=6 ;;
+        --status)    ACTION=7 ;;
+        --dry-run)   DRY_RUN=true ;;
+        -y|--yes)    ASSUME_YES=true ;;
+        -h|--help)   usage; exit 0 ;;
+        *)
+            error "未知参数: $1"
+            usage >&2
+            exit 1
+            ;;
+    esac
+    shift
+done
+
+# ==========================================
+# 运行环境预检
+# ==========================================
+require_cmd awk grep tail wc dd mkswap swapon swapoff sysctl systemctl modprobe free chmod cat date cp stat mkdir tr sed
+
+if [ "$EUID" -ne 0 ]; then
+    die "请使用 root 用户或 sudo 运行此脚本。"
+fi
+
+if [ ! -d /run/systemd/system ]; then
+    die "未检测到 Systemd，此脚本仅支持 Systemd 系统。不支持 OpenVZ/LXC 容器、SysVinit 或 Upstart。"
+fi
+
+ZRAM_SUPPORTED=false
+if grep -qw zram /proc/modules 2>/dev/null; then
+    ZRAM_SUPPORTED=true
+elif [ -e /dev/zram0 ] || [ -d /sys/block/zram0 ]; then
+    ZRAM_SUPPORTED=true
+elif modprobe --dry-run zram >/dev/null 2>&1; then
+    ZRAM_SUPPORTED=true
+fi
+if ! $ZRAM_SUPPORTED; then
+    die "内核不支持 zram 模块，或当前环境不允许加载。"
+fi
+
+# zramctl 可选，检测 --find 与 --bytes
+ZRAMCTL_AVAILABLE=false
+ZRAMCTL_FIND=false
+ZRAMCTL_BYTES=false
+ZRAMCTL_BYTES_OPT=""
+if command -v zramctl >/dev/null 2>&1; then
+    ZRAMCTL_AVAILABLE=true
+    ZRAM_HELP=$(zramctl --help 2>&1 || true)
+    if printf '%s\n' "$ZRAM_HELP" | grep -q -- '--find'; then
+        ZRAMCTL_FIND=true
+    fi
+    if printf '%s\n' "$ZRAM_HELP" | grep -q -- '--bytes'; then
+        ZRAMCTL_BYTES=true
+        ZRAMCTL_BYTES_OPT="--bytes"
+    fi
+fi
+if $ZRAMCTL_AVAILABLE && ! $ZRAMCTL_FIND; then
+    warn "当前 zramctl 不支持 --find，将使用 sysfs 备用方案。"
+fi
+
+if dd if=/dev/zero of=/dev/null bs=1M count=0 status=progress >/dev/null 2>&1; then
+    DD_PROGRESS=true
+else
+    DD_PROGRESS=false
+fi
+
+# 加载配置文件，并确定 sysctl 期望值
+load_config
+SYSCTL_SWAPPINESS="${CFG_SWAPPINESS:-100}"
+SYSCTL_PAGE_CLUSTER="${CFG_PAGE_CLUSTER:-0}"
+SYSCTL_VFS_CACHE_PRESSURE="${CFG_VFS_CACHE_PRESSURE:-50}"
+
+if $DRY_RUN; then
+    info ""
+    warn "========== 预演模式已启用：所有写操作只打印不执行 =========="
+fi
+
+# ==========================================
 # 菜单选择
 # ==========================================
 if [ -z "$ACTION" ]; then
@@ -572,17 +845,22 @@ if [ -z "$ACTION" ]; then
     info "=========================================="
     info "  Linux ZRAM + Swap + BBR 管理脚本"
     info "=========================================="
-    info "  1) 自动模式（使用推荐值，一键配置）"
+    info "  1) 自动模式（使用推荐值/配置文件，一键配置）"
     info "  2) 自定义配置（手动输入大小）"
     info "  3) 验证配置（检查当前状态）"
-    info "  4) 删除卸载（清除 ZRAM/Swap 配置）"
+    info "  4) 删除卸载（清除 ZRAM/Swap 配置并恢复内核参数）"
     info "  5) 开启 BBR 网络加速"
     info "  6) 关闭 BBR 网络加速"
+    info "  7) 实时状态面板（压缩率/使用率/BBR）"
     info "=========================================="
-    read -r -p "请选择操作 (1/2/3/4/5/6): " ACTION
+    read -r -p "请选择操作 (1/2/3/4/5/6/7): " ACTION
 fi
 
 case "$ACTION" in
+    7)
+        status_panel
+        exit 0
+        ;;
     5)
         enable_bbr
         ;;
@@ -659,29 +937,34 @@ fi
 
 if grep -qF "$SWAP_FILE" /proc/swaps 2>/dev/null; then
     info "⚠️ 检测到已存在 ${SWAP_FILE}，正在卸载并重新创建..."
-    swapoff "$SWAP_FILE" || die "无法关闭已存在的 ${SWAP_FILE}。"
+    run swapoff "$SWAP_FILE" || die "无法关闭已存在的 ${SWAP_FILE}。"
 fi
 
 backup_fstab
 
 info "⏳ 正在创建磁盘 Swap 文件 (${SWAP_FILE})..."
-if $DD_PROGRESS; then
-    dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$SWAP_MB" status=progress || die "创建 Swap 文件失败。"
+if $DRY_RUN; then
+    info "  [预演] dd if=/dev/zero of=${SWAP_FILE} bs=1M count=${SWAP_MB}"
 else
-    dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$SWAP_MB" || die "创建 Swap 文件失败。"
+    if $DD_PROGRESS; then
+        dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$SWAP_MB" status=progress || die "创建 Swap 文件失败。"
+    else
+        dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$SWAP_MB" || die "创建 Swap 文件失败。"
+    fi
 fi
 
-# 校验实际文件大小，避免部分写入导致后续 mkswap/swapon 失败
-ACTUAL_BYTES=$(stat -c %s "$SWAP_FILE" 2>/dev/null || echo 0)
-EXPECTED_BYTES=$((SWAP_MB * 1024 * 1024))
-if ! [[ "$ACTUAL_BYTES" =~ ^[0-9]+$ ]] || [ "$ACTUAL_BYTES" -lt "$EXPECTED_BYTES" ]; then
-    rm -f "$SWAP_FILE"
-    die "Swap 文件大小异常（实际 ${ACTUAL_BYTES} 字节，期望 ${EXPECTED_BYTES} 字节）。"
+if ! $DRY_RUN; then
+    ACTUAL_BYTES=$(stat -c %s "$SWAP_FILE" 2>/dev/null || echo 0)
+    EXPECTED_BYTES=$((SWAP_MB * 1024 * 1024))
+    if ! [[ "$ACTUAL_BYTES" =~ ^[0-9]+$ ]] || [ "$ACTUAL_BYTES" -lt "$EXPECTED_BYTES" ]; then
+        remove_file "$SWAP_FILE"
+        die "Swap 文件大小异常（实际 ${ACTUAL_BYTES} 字节，期望 ${EXPECTED_BYTES} 字节）。"
+    fi
 fi
 
-chmod 600 "$SWAP_FILE" || die "设置 ${SWAP_FILE} 权限失败。"
-mkswap "$SWAP_FILE" || die "格式化 Swap 文件失败。"
-swapon "$SWAP_FILE" -p 10 || die "启用 Swap 文件失败。"
+run chmod 600 "$SWAP_FILE" || die "设置 ${SWAP_FILE} 权限失败。"
+run mkswap "$SWAP_FILE" || die "格式化 Swap 文件失败。"
+run swapon "$SWAP_FILE" -p 10 || die "启用 Swap 文件失败。"
 
 safe_fstab_update "$SWAP_FILE" "${SWAP_FILE} none swap sw,pri=10 0 0" /etc/fstab
 info "✅ 磁盘 Swap 配置完成。"
@@ -691,13 +974,13 @@ info "✅ 磁盘 Swap 配置完成。"
 # ==========================================
 info "⏳ 正在配置 ZRAM..."
 
-modprobe zram 2>/dev/null || true
-if ! grep -qw zram /proc/modules 2>/dev/null && [ ! -e /dev/zram0 ] && [ ! -d /sys/block/zram0 ]; then
+run modprobe zram 2>/dev/null || true
+if ! $DRY_RUN && ! grep -qw zram /proc/modules 2>/dev/null && [ ! -e /dev/zram0 ] && [ ! -d /sys/block/zram0 ]; then
     die "无法加载 zram 内核模块。"
 fi
 
 if $ZRAMCTL_AVAILABLE && $ZRAMCTL_FIND; then
-    cat > "$ZRAM_START" <<'EOF'
+    cat <<'EOF' | write_file "$ZRAM_START"
 #!/bin/bash
 # 由 setup_swap_zram.sh 生成：启动 ZRAM（zramctl 方案）
 set -uo pipefail
@@ -711,7 +994,6 @@ fi
 
 modprobe zram 2>/dev/null || true
 
-# 清理上一次运行遗留的设备与状态
 if [ -f "$STATE_FILE" ]; then
     OLD_DEV=$(cat "$STATE_FILE" 2>/dev/null || true)
     if [ -n "$OLD_DEV" ]; then
@@ -741,7 +1023,7 @@ swapon "$ZRAM_DEV" -p 100 || exit 1
 printf '%s\n' "$ZRAM_DEV" > "$STATE_FILE" || exit 1
 EOF
 
-    cat > "$ZRAM_STOP" <<'EOF'
+    cat <<'EOF' | write_file "$ZRAM_STOP"
 #!/bin/bash
 # 由 setup_swap_zram.sh 生成：停止 ZRAM（zramctl 方案）
 set -uo pipefail
@@ -757,7 +1039,7 @@ if [ -f "$STATE_FILE" ]; then
 fi
 EOF
 else
-    cat > "$ZRAM_START" <<'EOF'
+    cat <<'EOF' | write_file "$ZRAM_START"
 #!/bin/bash
 # 由 setup_swap_zram.sh 生成：启动 ZRAM（sysfs 备用方案）
 set -uo pipefail
@@ -775,7 +1057,6 @@ if [ ! -e /sys/block/zram0/disksize ]; then
     exit 1
 fi
 
-# 重置设备，避免旧配置导致 disksize 写入失败
 echo 1 > /sys/block/zram0/reset 2>/dev/null || true
 
 AVAILABLE_ALGO=$(cat /sys/block/zram0/comp_algorithm 2>/dev/null || true)
@@ -799,7 +1080,7 @@ swapon /dev/zram0 -p 100 || exit 1
 printf 'zram0\n' > "$STATE_FILE" || exit 1
 EOF
 
-    cat > "$ZRAM_STOP" <<'EOF'
+    cat <<'EOF' | write_file "$ZRAM_STOP"
 #!/bin/bash
 # 由 setup_swap_zram.sh 生成：停止 ZRAM（sysfs 备用方案）
 set -uo pipefail
@@ -816,10 +1097,14 @@ fi
 EOF
 fi
 
-chmod 700 "$ZRAM_START" || die "设置 ${ZRAM_START} 权限失败。"
-chmod 700 "$ZRAM_STOP" || die "设置 ${ZRAM_STOP} 权限失败。"
+if ! $DRY_RUN; then
+    chmod 700 "$ZRAM_START" || die "设置 ${ZRAM_START} 权限失败。"
+    chmod 700 "$ZRAM_STOP" || die "设置 ${ZRAM_STOP} 权限失败。"
+else
+    info "  [预演] chmod 700 ${ZRAM_START} ${ZRAM_STOP}"
+fi
 
-cat > "$ZRAM_SERVICE" <<EOF
+cat <<EOF | write_file "$ZRAM_SERVICE"
 [Unit]
 Description=Auto Setup ZRAM (${ZRAM_MB}MB)
 Before=swap.target
@@ -835,18 +1120,22 @@ ExecStop=${ZRAM_STOP}
 WantedBy=multi-user.target
 EOF
 
-systemctl daemon-reload || die "systemctl daemon-reload 失败。"
-systemctl stop zram-auto.service 2>/dev/null || true
+run systemctl daemon-reload || die "systemctl daemon-reload 失败。"
+run systemctl stop zram-auto.service 2>/dev/null || true
 
 SERVICE_OK=true
-if ! systemctl enable --now zram-auto.service; then
-    warn "ZRAM 服务启动失败，请检查日志: journalctl -u zram-auto.service"
-    SERVICE_OK=false
-elif ! systemctl is-active zram-auto.service >/dev/null 2>&1; then
-    warn "ZRAM 服务已启用但未处于运行状态。"
-    SERVICE_OK=false
+if $DRY_RUN; then
+    info "  [预演] systemctl enable --now zram-auto.service"
 else
-    info "✅ ZRAM 配置完成。"
+    if ! systemctl enable --now zram-auto.service; then
+        warn "ZRAM 服务启动失败，请检查日志: journalctl -u zram-auto.service"
+        SERVICE_OK=false
+    elif ! systemctl is-active zram-auto.service >/dev/null 2>&1; then
+        warn "ZRAM 服务已启用但未处于运行状态。"
+        SERVICE_OK=false
+    else
+        info "✅ ZRAM 配置完成。"
+    fi
 fi
 
 # ==========================================
@@ -854,35 +1143,54 @@ fi
 # ==========================================
 info "⏳ 正在优化系统内核交换参数..."
 
-cat > "$SYSCTL_CONF" <<EOF
+backup_original_sysctl
+
+cat <<EOF | write_file "$SYSCTL_CONF"
 # 优先使用 Swap（有极快的 ZRAM，调高此值可减少 OOM）
-vm.swappiness=100
+vm.swappiness=${SYSCTL_SWAPPINESS}
 # 避免一次性读取多个内存页到 Swap，ZRAM 按页压缩，设为 0 最高效
-vm.page-cluster=0
+vm.page-cluster=${SYSCTL_PAGE_CLUSTER}
 # 倾向于保留目录和 inode 缓存
-vm.vfs_cache_pressure=50
+vm.vfs_cache_pressure=${SYSCTL_VFS_CACHE_PRESSURE}
 EOF
 
-if ! sysctl -p "$SYSCTL_CONF" >/dev/null 2>&1; then
+if $DRY_RUN; then
+    info "  [预演] sysctl -p ${SYSCTL_CONF}"
+elif ! sysctl -p "$SYSCTL_CONF" >/dev/null 2>&1; then
     warn "内核参数应用失败，请检查 ${SYSCTL_CONF}。"
 fi
 
-SYSCTL_OK=true
-for param in "vm.swappiness=100" "vm.page-cluster=0" "vm.vfs_cache_pressure=50"; do
-    key="${param%%=*}"
-    expected="${param#*=}"
-    current=$(sysctl -n "$key" 2>/dev/null || true)
-    if [ "$current" != "$expected" ]; then
-        SYSCTL_OK=false
+if ! $DRY_RUN; then
+    SYSCTL_OK=true
+    for param in "vm.swappiness=${SYSCTL_SWAPPINESS}" "vm.page-cluster=${SYSCTL_PAGE_CLUSTER}" "vm.vfs_cache_pressure=${SYSCTL_VFS_CACHE_PRESSURE}"; do
+        key="${param%%=*}"
+        expected="${param#*=}"
+        current=$(sysctl -n "$key" 2>/dev/null || true)
+        if [ "$current" != "$expected" ]; then
+            SYSCTL_OK=false
+        fi
+    done
+    if ! $SYSCTL_OK; then
+        warn "部分内核参数未生效，请检查当前内核是否支持。"
     fi
-done
-if ! $SYSCTL_OK; then
-    warn "部分内核参数未生效，请检查当前内核是否支持。"
+else
+    SYSCTL_OK=true
 fi
 
+save_config
+
 # ==========================================
-# 配置后验证
+# 配置后验证（预演模式到此结束）
 # ==========================================
+if $DRY_RUN; then
+    info ""
+    info "=========================================="
+    info "  🔍 预演完成：以上操作均未实际执行"
+    info "=========================================="
+    info "💡 去掉 --dry-run 重新运行即可真正应用配置。"
+    exit 0
+fi
+
 info ""
 info "=========================================="
 info "  🔍 正在验证配置..."

@@ -4,12 +4,14 @@
 
 ## 功能特性
 
-- **自动模式** - 按 GB 整数档位一键配置，输出统一用 GB 显示
+- **自动模式** - 按 GB 整数档位一键配置，输出统一用 GB 显示；优先读取配置文件
 - **自定义配置** - 手动输入大小，支持 `4G` 这样的 GB 写法，也支持纯数字 MB
 - **BBR 加速** - 独立开启/关闭 BBR 拥塞控制，自动持久化并验证
-- **删除卸载** - 完全清除 ZRAM/Swap 配置，自动备份 `/etc/fstab`
-- **验证配置** - 检查当前 ZRAM、Swap 与 BBR 状态
-- **非交互参数** - 支持 `--auto` / `--verify` / `--uninstall` / `--bbr` / `--no-bbr`，便于自动化调用
+- **配置外置** - 参数写入 `/etc/swap-zram.conf`，可手动编辑后重新运行生效
+- **卸载回滚** - 卸载时自动恢复安装前的原始内核参数，并备份 `/etc/fstab`
+- **实时状态** - `--status` 面板展示 ZRAM 压缩率、Swap 使用率、BBR 状态
+- **预演模式** - `--dry-run` 只打印将执行的操作，不改动系统
+- **非交互参数** - 支持 `--auto` / `--verify` / `--status` / `--uninstall` / `--bbr` / `--no-bbr` / `--dry-run`
 - **兼容性回退** - 无 `zramctl` 或旧版 `zramctl` 时自动使用 sysfs 方案
 
 ## 使用方法
@@ -33,19 +35,22 @@ curl -sSL https://raw.githubusercontent.com/qqgtr/swap/main/setup_swap_zram.sh -
 不带参数运行时显示菜单：
 
 ```
-1) 自动模式（使用推荐值，一键配置）
+1) 自动模式（使用推荐值/配置文件，一键配置）
 2) 自定义配置（手动输入大小）
 3) 验证配置（检查当前状态）
-4) 删除卸载（清除 ZRAM/Swap 配置）
+4) 删除卸载（清除 ZRAM/Swap 配置并恢复内核参数）
 5) 开启 BBR 网络加速
 6) 关闭 BBR 网络加速
+7) 实时状态面板（压缩率/使用率/BBR）
 ```
 
 ### 命令行参数
 
 ```bash
 sudo bash setup_swap_zram.sh --auto              # 自动模式，无需交互
+sudo bash setup_swap_zram.sh --status            # 实时状态面板
 sudo bash setup_swap_zram.sh --verify            # 仅检查当前状态
+sudo bash setup_swap_zram.sh --auto --dry-run    # 预演：只打印不执行
 sudo bash setup_swap_zram.sh --bbr               # 开启 BBR 网络加速
 sudo bash setup_swap_zram.sh --no-bbr            # 关闭 BBR，恢复默认拥塞控制
 sudo bash setup_swap_zram.sh --uninstall --yes   # 卸载且不询问确认
@@ -55,6 +60,28 @@ sudo bash setup_swap_zram.sh --help              # 查看帮助
 ### 自定义输入单位
 
 自定义模式下输入纯数字按 **MB** 处理，也支持 `数字+G/g` 按 **GB** 处理，例如 `4G` 等于 `4096MB`；直接回车则使用推荐档位。脚本提示与验证结果统一以 **GB** 显示。
+
+## 配置外置与回滚
+
+- 安装完成后生成 `/etc/swap-zram.conf`，内容示例：
+  ```bash
+  ZRAM_MB=2048
+  SWAP_MB=4096
+  SWAPPINESS=100
+  PAGE_CLUSTER=0
+  VFS_CACHE_PRESSURE=50
+  ```
+- 下次运行时自动读取该文件，大小与内核参数以配置值为准；直接编辑配置再运行 `--auto` 即可应用。
+- 首次安装前，脚本把 `vm.swappiness` / `vm.page-cluster` / `vm.vfs_cache_pressure` 的原始值备份到 `/etc/swap-zram.sysctl.bak`。
+- 执行 `--uninstall` 时会从备份恢复这些原始值并清理备份文件，避免调优参数残留。若备份文件丢失，会给出提示并跳过恢复。
+
+## 预演模式（--dry-run）
+
+`--dry-run` 可与任意操作组合。所有写操作（创建 Swap 文件、写 systemd 服务、修改 sysctl、卸载删除、BBR 开关）都只打印 `[预演]` 提示而不真正执行，用于变更前确认行为。注意：状态类命令（`--status` / `--verify`）本身是只读的。
+
+## 实时状态面板（--status）
+
+展示内存概况、每个 ZRAM 设备的算法/大小/数据量/压缩后大小/压缩比（需 zramctl 支持 `--bytes`）、Swap 文件使用率、当前内核参数、BBR 状态、服务状态以及配置文件内容。
 
 ## BBR 网络加速
 
@@ -110,8 +137,8 @@ BBR 要求 Linux 4.9 及以上内核；`--verify` 会显示当前 BBR 状态，�
 | 操作系统 | Linux（支持 Systemd） |
 | 内核模块 | 支持 ZRAM 模块（主流发行版默认内置）；BBR 需 Linux 4.9+ 与 `tcp_bbr` |
 | 权限 | root 或 sudo 权限 |
-| 必需工具 | bash、systemctl、modprobe、free、dd、mkswap、swapon、swapoff、sysctl、mkdir、tr |
-| 可选工具 | zramctl（推荐；缺失或过旧时自动回退到 sysfs 方案） |
+| 必需工具 | bash、systemctl、modprobe、free、dd、mkswap、swapon、swapoff、sysctl、mkdir、tr、sed |
+| 可选工具 | zramctl（推荐；缺失或过旧时自动回退到 sysfs 方案；支持 `--bytes` 时状态面板显示压缩比） |
 
 ## 配置策略
 
@@ -128,7 +155,9 @@ BBR 要求 Linux 4.9 及以上内核；`--verify` 会显示当前 BBR 状态，�
 - **ZRAM** - 压缩内存交换，按 GB 整数档位配置，优先级 100（高）；优先使用 zstd，自动回退 lzo-rle / lzo / lz4
 - **磁盘 Swap** - `/swapfile`，按 GB 整数档位配置，优先级 10（低）
 - **Systemd 服务** - 开机自启 `zram-auto.service`
-- **交换内核参数** - `vm.swappiness=100`, `vm.page-cluster=0`, `vm.vfs_cache_pressure=50`
+- **交换内核参数** - `vm.swappiness=100`, `vm.page-cluster=0`, `vm.vfs_cache_pressure=50`（值可在配置文件中覆盖）
+- **配置文件** - `/etc/swap-zram.conf`（安装后生成，可手动编辑）
+- **回滚备份** - `/etc/swap-zram.sysctl.bak`（保存安装前的原始内核参数）
 - **BBR 配置** - `/etc/sysctl.d/99-bbr.conf` 与 `/etc/modules-load.d/tcp_bbr.conf`（独立开启时生成）
 
 ## 安全性说明
@@ -137,5 +166,8 @@ BBR 要求 Linux 4.9 及以上内核；`--verify` 会显示当前 BBR 状态，�
 - 使用字段精确匹配清理 fstab 条目，避免误删注释或其他设备的 swap 条目
 - 创建 Swap 文件后会校验实际大小，并严格检查 `mkswap` / `swapon` 的执行结果
 - 卸载时会同时停止已运行但未启用开机自启的 `zram-auto.service`
+- 卸载时从 `/etc/swap-zram.sysctl.bak` 恢复原始内核参数，避免调优值残留
+- 配置文件解析只接受数字值，忽略注释与空白，避免注入
 - 生成的 `/usr/local/bin/zram-*.sh` 权限为 `700`，仅 root 可读写执行
 - BBR 配置与 ZRAM/Swap 解耦：`--uninstall` 不会关闭 BBR，需用 `--no-bbr` 单独关闭
+- `--dry-run` 下所有写操作均被拦截，可安全预演变更
