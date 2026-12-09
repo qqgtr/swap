@@ -863,9 +863,11 @@ case "$ACTION" in
         ;;
     5)
         enable_bbr
+        exit 0
         ;;
     6)
         disable_bbr
+        exit 0
         ;;
     4)
         if ! $ASSUME_YES; then
@@ -877,6 +879,7 @@ case "$ACTION" in
             fi
         fi
         uninstall
+        exit 0
         ;;
     3)
         verify || true
@@ -927,6 +930,10 @@ case "$ACTION" in
         info ""
         ;;
 esac
+
+# 防御性校验：走到安装流程时，尺寸变量必须已由配置模式确定
+: "${ZRAM_MB:?内部错误：ZRAM_MB 未设置}"
+: "${SWAP_MB:?内部错误：SWAP_MB 未设置}"
 
 # ==========================================
 # 配置磁盘 Swap 文件
