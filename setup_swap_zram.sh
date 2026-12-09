@@ -19,9 +19,12 @@ BBR_SYSCTL_CONF="/etc/sysctl.d/99-bbr.conf"
 BBR_MODULES_CONF="/etc/modules-load.d/tcp_bbr.conf"
 CONFIG_FILE="/etc/swap-zram.conf"
 SYSCTL_BACKUP="/etc/swap-zram.sysctl.bak"
+# 尺寸上限（MB）= 1TB，防止误输入导致超大 Swap 文件或算术溢出
+MAX_SIZE_MB=1048576
 
 # 运行状态
 DRY_RUN=false
+NORMALIZED_UINT=0
 CONFIG_LOADED=false
 CFG_ZRAM_MB=""
 CFG_SWAP_MB=""
@@ -86,15 +89,33 @@ remove_file() {
     done
 }
 
-# 验证输入是否为正整数（防注入），并限制长度避免算术溢出
+# 校验并规范化无符号整数：
+#   - 仅接受纯数字（防注入）
+#   - 用 10# 去掉前导零，避免 bash 把 "08" / "0100" 当八进制解析
+#   - 限制长度与上限，避免算术溢出或误创建超大 Swap
+# 成功时把规范化后的十进制值写入全局 NORMALIZED_UINT，失败返回非 0
+normalize_uint() {
+    local raw="$1"
+    local max="$2"
+    local n
+    [[ "$raw" =~ ^[0-9]+$ ]] || return 1
+    [ "${#raw}" -le 9 ] || return 1
+    n=$((10#$raw)) || return 1
+    [ "$n" -le "$max" ] || return 1
+    NORMALIZED_UINT=$n
+    return 0
+}
+
+# 验证输入是否为正整数，并限制上限避免算术溢出
 validate_positive_int() {
     local input="$1"
     local name="$2"
-    if ! [[ "$input" =~ ^[0-9]+$ ]] || [ "$input" -le 0 ]; then
-        die "${name}必须是正整数，当前值: '${input}'"
+    local max="${3:-$MAX_SIZE_MB}"
+    if ! normalize_uint "$input" "$max"; then
+        die "${name}必须是 1~${max} 之间的正整数，当前值: '${input}'"
     fi
-    if [ "${#input}" -gt 12 ]; then
-        die "${name}数值过大，当前值: '${input}'"
+    if [ "$NORMALIZED_UINT" -le 0 ]; then
+        die "${name}必须大于 0，当前值: '${input}'"
     fi
 }
 
@@ -109,6 +130,8 @@ parse_size_mb() {
         if [ "${#num}" -gt 9 ]; then
             die "${name}数值过大，当前值: '${raw}'"
         fi
+        # 用 10# 去掉前导零，避免 "08G" 这类输入被当成八进制解析失败
+        num=$((10#$num))
         mb=$((num * 1024))
     elif [[ "$raw" =~ ^[0-9]+$ ]]; then
         mb=$raw
@@ -116,7 +139,7 @@ parse_size_mb() {
         die "${name}格式错误，请输入数字（MB）或数字+G（GB），当前值: '${raw}'"
     fi
     validate_positive_int "$mb" "$name"
-    PARSED_SIZE_MB=$mb
+    PARSED_SIZE_MB=$NORMALIZED_UINT
 }
 
 # 把 MB 向上取整到整 GB，并返回 MB（最小 1GB）
@@ -127,10 +150,14 @@ round_up_gb_mb() {
     printf '%s' $((gb * 1024))
 }
 
-# MB 转 GB 显示字符串（输入应为 1024 的整数倍）
+# MB 转 GB 显示：整 GB 显示整数，非整 GB 保留一位小数（避免截断误报）
 mb_to_gb_str() {
     local mb="$1"
-    printf '%s' $((mb / 1024))
+    if [ $((mb % 1024)) -eq 0 ]; then
+        printf '%s' $((mb / 1024))
+    else
+        awk -v m="$mb" 'BEGIN { printf "%.1f", m/1024 }'
+    fi
 }
 
 # MB 转 GB 显示（保留一位小数，适用于任意 MB 值）
@@ -159,7 +186,7 @@ load_config() {
     CFG_VFS_CACHE_PRESSURE=""
     [ -f "$CONFIG_FILE" ] || return 0
 
-    local line key value
+    local line key value max
     while IFS= read -r line || [ -n "$line" ]; do
         line="${line#"${line%%[![:space:]]*}"}"
         case "$line" in ''|\#*) continue ;; esac
@@ -169,11 +196,32 @@ load_config() {
         value="$(printf '%s' "$value" | tr -d '[:space:]')"
         value="${value%%#*}"
         case "$key" in
-            ZRAM_MB)             [[ "$value" =~ ^[0-9]+$ ]] && CFG_ZRAM_MB=$value ;;
-            SWAP_MB)             [[ "$value" =~ ^[0-9]+$ ]] && CFG_SWAP_MB=$value ;;
-            SWAPPINESS)          [[ "$value" =~ ^[0-9]+$ ]] && CFG_SWAPPINESS=$value ;;
-            PAGE_CLUSTER)        [[ "$value" =~ ^[0-9]+$ ]] && CFG_PAGE_CLUSTER=$value ;;
-            VFS_CACHE_PRESSURE)  [[ "$value" =~ ^[0-9]+$ ]] && CFG_VFS_CACHE_PRESSURE=$value ;;
+            ZRAM_MB|SWAP_MB)
+                if normalize_uint "$value" "$MAX_SIZE_MB" && [ "$NORMALIZED_UINT" -gt 0 ]; then
+                    case "$key" in
+                        ZRAM_MB) CFG_ZRAM_MB=$NORMALIZED_UINT ;;
+                        SWAP_MB) CFG_SWAP_MB=$NORMALIZED_UINT ;;
+                    esac
+                else
+                    warn "配置文件中 ${key} 的值无效: '${value}'（应为 1~${MAX_SIZE_MB} 的整数），已忽略。"
+                fi
+                ;;
+            SWAPPINESS|PAGE_CLUSTER|VFS_CACHE_PRESSURE)
+                case "$key" in
+                    SWAPPINESS)         max=100 ;;
+                    PAGE_CLUSTER)       max=31 ;;
+                    VFS_CACHE_PRESSURE) max=10000 ;;
+                esac
+                if normalize_uint "$value" "$max"; then
+                    case "$key" in
+                        SWAPPINESS)         CFG_SWAPPINESS=$NORMALIZED_UINT ;;
+                        PAGE_CLUSTER)       CFG_PAGE_CLUSTER=$NORMALIZED_UINT ;;
+                        VFS_CACHE_PRESSURE) CFG_VFS_CACHE_PRESSURE=$NORMALIZED_UINT ;;
+                    esac
+                else
+                    warn "配置文件中 ${key} 的值无效: '${value}'（应为 0~${max} 的整数），已忽略。"
+                fi
+                ;;
         esac
     done < "$CONFIG_FILE"
     CONFIG_LOADED=true
@@ -333,13 +381,7 @@ recommend_sizes() {
     local mem_gb=$(((TOTAL_MEM_MB + 1023) / 1024))
     info "✅ 检测到物理内存: ${TOTAL_MEM_MB} MB（约 ${mem_gb} GB）"
 
-    if [ -n "$CFG_ZRAM_MB" ] && [ -n "$CFG_SWAP_MB" ]; then
-        DEFAULT_ZRAM_MB=$CFG_ZRAM_MB
-        DEFAULT_SWAP_MB=$CFG_SWAP_MB
-        info "✅ 使用配置文件中的大小: ZRAM $(mb_to_gb_display "$DEFAULT_ZRAM_MB") GB / Swap $(mb_to_gb_display "$DEFAULT_SWAP_MB") GB"
-        return 0
-    fi
-
+    # 先按内存档位计算推荐值
     # ZRAM = 内存一半，向上取整到整 GB
     DEFAULT_ZRAM_MB=$(round_up_gb_mb $((TOTAL_MEM_MB / 2)))
 
@@ -355,6 +397,13 @@ recommend_sizes() {
     DEFAULT_SWAP_MB=$(round_up_gb_mb "$raw_swap_mb")
     if [ "$DEFAULT_SWAP_MB" -gt 8192 ]; then
         DEFAULT_SWAP_MB=8192
+    fi
+
+    # 配置文件中的尺寸逐项覆盖（允许只配置其中一项，另一项仍用推荐值）
+    if [ -n "$CFG_ZRAM_MB" ] || [ -n "$CFG_SWAP_MB" ]; then
+        if [ -n "$CFG_ZRAM_MB" ]; then DEFAULT_ZRAM_MB=$CFG_ZRAM_MB; fi
+        if [ -n "$CFG_SWAP_MB" ]; then DEFAULT_SWAP_MB=$CFG_SWAP_MB; fi
+        info "✅ 应用配置文件中的大小: ZRAM $(mb_to_gb_display "$DEFAULT_ZRAM_MB") GB / Swap $(mb_to_gb_display "$DEFAULT_SWAP_MB") GB"
     fi
 }
 
@@ -407,7 +456,11 @@ enable_bbr() {
     info "=========================================="
 
     if ! bbr_available; then
-        die "当前内核不支持 BBR（需 Linux 4.9+ 且包含 tcp_bbr 模块）。"
+        if $DRY_RUN; then
+            warn "当前内核未检测到 BBR；预演模式仍继续展示将要执行的操作。"
+        else
+            die "当前内核不支持 BBR（需 Linux 4.9+ 且包含 tcp_bbr 模块）。"
+        fi
     fi
 
     if $DRY_RUN; then
@@ -602,13 +655,22 @@ uninstall() {
         esac
     done < <(tail -n +2 /proc/swaps 2>/dev/null)
 
-    [ -f "$ZRAM_SERVICE" ] && { info "🗑️ 删除 ${ZRAM_SERVICE}..."; remove_file "$ZRAM_SERVICE"; }
-    [ -f "$ZRAM_START" ] && { info "🗑️ 删除 ${ZRAM_START}..."; remove_file "$ZRAM_START"; }
-    [ -f "$ZRAM_STOP" ] && { info "🗑️ 删除 ${ZRAM_STOP}..."; remove_file "$ZRAM_STOP"; }
+    if [ -f "$ZRAM_SERVICE" ] || $DRY_RUN; then
+        info "🗑️ 删除 ${ZRAM_SERVICE}..."
+        remove_file "$ZRAM_SERVICE"
+    fi
+    if [ -f "$ZRAM_START" ] || $DRY_RUN; then
+        info "🗑️ 删除 ${ZRAM_START}..."
+        remove_file "$ZRAM_START"
+    fi
+    if [ -f "$ZRAM_STOP" ] || $DRY_RUN; then
+        info "🗑️ 删除 ${ZRAM_STOP}..."
+        remove_file "$ZRAM_STOP"
+    fi
 
     remove_file "$ZRAM_STATE_FILE" /run/zram_dev_name
 
-    if grep -qF "$SWAP_FILE" /proc/swaps 2>/dev/null; then
+    if $DRY_RUN || grep -qF "$SWAP_FILE" /proc/swaps 2>/dev/null; then
         info "⏳ 关闭磁盘 Swap..."
         run swapoff "$SWAP_FILE" 2>/dev/null || warn "关闭 ${SWAP_FILE} 失败，请检查是否被占用。"
     fi
@@ -617,7 +679,7 @@ uninstall() {
         remove_file "$SWAP_FILE"
     fi
 
-    if awk -v path="$SWAP_FILE" '$1 == path && $3 == "swap" { found=1 } END { exit !found }' /etc/fstab 2>/dev/null; then
+    if $DRY_RUN || awk -v path="$SWAP_FILE" '$1 == path && $3 == "swap" { found=1 } END { exit !found }' /etc/fstab 2>/dev/null; then
         info "🗑️ 从 /etc/fstab 移除 Swap 条目..."
         backup_fstab
         safe_fstab_remove "$SWAP_FILE" /etc/fstab
@@ -854,6 +916,10 @@ if [ -z "$ACTION" ]; then
     info "  7) 实时状态面板（压缩率/使用率/BBR）"
     info "=========================================="
     read -r -p "请选择操作 (1/2/3/4/5/6/7): " ACTION
+    if [ -z "$ACTION" ]; then
+        ACTION=1
+        info "（未输入，默认使用自动模式）"
+    fi
 fi
 
 case "$ACTION" in
@@ -917,7 +983,7 @@ case "$ACTION" in
         info "📊 计划配置 Swap 文件: $(mb_to_gb_display "$SWAP_MB") GB (低优先级)"
         info ""
         ;;
-    1|*)
+    1)
         info ""
         info "开始自动配置 ZRAM 和 Swap..."
         recommend_sizes
@@ -929,11 +995,24 @@ case "$ACTION" in
         info "📊 自动配置 Swap 文件: $(mb_to_gb_str "$SWAP_MB") GB (低优先级)"
         info ""
         ;;
+    *)
+        error "无效选择: '${ACTION}'（可选 1/2/3/4/5/6/7）"
+        usage >&2
+        exit 1
+        ;;
 esac
 
-# 防御性校验：走到安装流程时，尺寸变量必须已由配置模式确定
+# 防御性校验：走到安装流程时，尺寸变量必须已由配置模式确定且落在安全范围内
 : "${ZRAM_MB:?内部错误：ZRAM_MB 未设置}"
 : "${SWAP_MB:?内部错误：SWAP_MB 未设置}"
+if ! normalize_uint "$ZRAM_MB" "$MAX_SIZE_MB" || [ "$NORMALIZED_UINT" -le 0 ]; then
+    die "ZRAM 尺寸无效（应为 1~${MAX_SIZE_MB} MB），已停止以避免创建超大 Swap 文件。"
+fi
+ZRAM_MB=$NORMALIZED_UINT
+if ! normalize_uint "$SWAP_MB" "$MAX_SIZE_MB" || [ "$NORMALIZED_UINT" -le 0 ]; then
+    die "Swap 尺寸无效（应为 1~${MAX_SIZE_MB} MB），已停止以避免创建超大 Swap 文件。"
+fi
+SWAP_MB=$NORMALIZED_UINT
 
 # ==========================================
 # 配置磁盘 Swap 文件
