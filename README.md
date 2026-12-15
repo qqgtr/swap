@@ -103,16 +103,23 @@ sudo bash setup_swap_zram.sh --bbr      # 开启
 sudo bash setup_swap_zram.sh --no-bbr   # 关闭
 ```
 
-开启时脚本会：
+开启时脚本会执行与手工配置等价的操作：
 
 - 检测内核是否提供 `bbr` 拥塞控制（不足时尝试 `modprobe tcp_bbr`）；
 - 写入 `/etc/modules-load.d/tcp_bbr.conf`，确保重启后加载模块；
-- 写入 `/etc/sysctl.d/99-bbr.conf`，设置 `net.core.default_qdisc=fq` 与 `net.ipv4.tcp_congestion_control=bbr`；
-- 立即应用并验证，失败时给出明确错误。
+- 向 `/etc/sysctl.conf` **追加**以下两行（等价于 `echo ... >> /etc/sysctl.conf`）：
+  ```bash
+  echo "net.core.default_qdisc=fq" >> /etc/sysctl.conf
+  echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf
+  ```
+- 执行 `sysctl -p` 立即应用；
+- 输出验证信息：`sysctl net.ipv4.tcp_available_congestion_control` 与 `lsmod | grep bbr`，并校验当前拥塞控制是否真的变为 `bbr`，失败时给出明确错误。
 
-关闭时删除上述两个配置文件，并把拥塞控制恢复为 `cubic`、队列规则恢复为 `fq_codel`。
+`/etc/sysctl.conf` 是系统文件，脚本**只追加本脚本的两行、绝不覆盖或整体删除**，改动前会备份为 `/etc/sysctl.conf.bak.<时间戳>`；重复执行 `--bbr` 会精确去重，不会累加重复行。
 
-BBR 要求 Linux 4.9 及以上内核；`--verify` 会显示当前 BBR 状态，但未开启 BBR 不会导致验证失败。
+关闭时（`--no-bbr`）只从 `/etc/sysctl.conf` 移除这两行、删除模块加载配置，并把拥塞控制恢复为 `cubic`、队列规则恢复为 `fq_codel`；文件里的其他设置保持不变。旧版本生成的 `/etc/sysctl.d/99-bbr.conf` 也会被自动清理。
+
+BBR 要求 Linux 4.9 及以上内核；`--status` / `--verify` 会显示当前 BBR 状态、可用拥塞控制列表与 `tcp_bbr` 模块加载情况，但未开启 BBR 不会导致验证失败。若 `lsmod` 不可用或 BBR 已内建进内核，脚本会回退读取 `/proc/modules` 并给出提示。
 
 ## 支持系统
 
@@ -149,7 +156,7 @@ BBR 要求 Linux 4.9 及以上内核；`--verify` 会显示当前 BBR 状态，�
 | 内核模块 | 支持 ZRAM 模块（主流发行版默认内置）；BBR 需 Linux 4.9+ 与 `tcp_bbr` |
 | 权限 | root 或 sudo 权限 |
 | 必需工具 | bash、systemctl、modprobe、free、dd、mkswap、swapon、swapoff、sysctl、mkdir、tr、sed |
-| 可选工具 | zramctl（推荐；缺失或过旧时自动回退到 sysfs 方案；支持 `--bytes` 时状态面板显示压缩比） |
+| 可选工具 | zramctl（推荐；缺失或过旧时自动回退到 sysfs 方案；支持 `--bytes` 时状态面板显示压缩比）、lsmod（用于 BBR 模块验证，缺失时回退读取 `/proc/modules`） |
 
 ## 配置策略
 
@@ -169,7 +176,7 @@ BBR 要求 Linux 4.9 及以上内核；`--verify` 会显示当前 BBR 状态，�
 - **交换内核参数** - `vm.swappiness=100`, `vm.page-cluster=0`, `vm.vfs_cache_pressure=50`（值可在配置文件中覆盖）
 - **配置文件** - `/etc/swap-zram.conf`（安装后生成，可手动编辑）
 - **回滚备份** - `/etc/swap-zram.sysctl.bak`（保存安装前的原始内核参数）
-- **BBR 配置** - `/etc/sysctl.d/99-bbr.conf` 与 `/etc/modules-load.d/tcp_bbr.conf`（独立开启时生成）
+- **BBR 配置** - 向 `/etc/sysctl.conf` 追加 `net.core.default_qdisc=fq` 与 `net.ipv4.tcp_congestion_control=bbr`，并执行 `sysctl -p`；模块加载配置 `/etc/modules-load.d/tcp_bbr.conf`
 
 ## 安全性说明
 
@@ -181,4 +188,5 @@ BBR 要求 Linux 4.9 及以上内核；`--verify` 会显示当前 BBR 状态，�
 - 配置文件解析只接受数字值并校验范围，忽略注释与空白，避免注入与异常尺寸
 - 生成的 `/usr/local/bin/zram-*.sh` 权限为 `700`，仅 root 可读写执行
 - BBR 配置与 ZRAM/Swap 解耦：`--uninstall` 不会关闭 BBR，需用 `--no-bbr` 单独关闭
+- 修改 `/etc/sysctl.conf` 前备份为 `/etc/sysctl.conf.bak.<时间戳>`；只追加/移除本脚本的两行参数，不覆盖系统原有配置
 - `--dry-run` 下所有写操作均被拦截，可安全预演变更
