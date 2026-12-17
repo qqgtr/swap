@@ -1,17 +1,16 @@
-# Linux 一键配置 ZRAM、Swap 与 BBR 脚本
+# Linux 一键配置 ZRAM 与 Swap 脚本
 
-自动识别内存大小并进行最优配置，支持 ZRAM 压缩交换、磁盘 Swap 文件管理和 BBR 网络加速。
+自动识别内存大小并进行最优配置，支持 ZRAM 压缩交换、磁盘 Swap 文件管理、配置外置与卸载回滚。
 
 ## 功能特性
 
 - **自动模式** - 按 GB 整数档位一键配置，输出统一用 GB 显示；优先读取配置文件
 - **自定义配置** - 手动输入大小，支持 `4G` 这样的 GB 写法，也支持纯数字 MB
-- **BBR 加速** - 独立开启/关闭 BBR 拥塞控制，自动持久化并验证
 - **配置外置** - 参数写入 `/etc/swap-zram.conf`，可手动编辑后重新运行生效
 - **卸载回滚** - 卸载时自动恢复安装前的原始内核参数，并备份 `/etc/fstab`
-- **实时状态** - `--status` 面板展示 ZRAM 压缩率、Swap 使用率、BBR 状态
+- **实时状态** - `--status` 面板展示 ZRAM 压缩率、Swap 使用率、内核参数与服务状态
 - **预演模式** - `--dry-run` 只打印将执行的操作，不改动系统
-- **非交互参数** - 支持 `--auto` / `--verify` / `--status` / `--uninstall` / `--bbr` / `--no-bbr` / `--dry-run`
+- **非交互参数** - 支持 `--auto` / `--verify` / `--status` / `--uninstall` / `--dry-run`
 - **兼容性回退** - 无 `zramctl` 或旧版 `zramctl` 时自动使用 sysfs 方案
 
 ## 使用方法
@@ -39,12 +38,10 @@ curl -sSL https://raw.githubusercontent.com/qqgtr/swap/main/setup_swap_zram.sh -
 2) 自定义配置（手动输入大小）
 3) 验证配置（检查当前状态）
 4) 删除卸载（清除 ZRAM/Swap 配置并恢复内核参数）
-5) 开启 BBR 网络加速
-6) 关闭 BBR 网络加速
-7) 实时状态面板（压缩率/使用率/BBR）
+5) 实时状态面板（压缩率/使用率）
 ```
 
-直接回车默认使用自动模式；输入 1~7 之外的值会报错并退出，不会误触发系统配置。
+直接回车默认使用自动模式；输入 1~5 之外的值会报错并退出，不会误触发系统配置。
 
 ### 命令行参数
 
@@ -53,8 +50,6 @@ sudo bash setup_swap_zram.sh --auto              # 自动模式，无需交互
 sudo bash setup_swap_zram.sh --status            # 实时状态面板
 sudo bash setup_swap_zram.sh --verify            # 仅检查当前状态
 sudo bash setup_swap_zram.sh --auto --dry-run    # 预演：只打印不执行
-sudo bash setup_swap_zram.sh --bbr               # 开启 BBR 网络加速
-sudo bash setup_swap_zram.sh --no-bbr            # 关闭 BBR，恢复默认拥塞控制
 sudo bash setup_swap_zram.sh --uninstall --yes   # 卸载且不询问确认
 sudo bash setup_swap_zram.sh --help              # 查看帮助
 ```
@@ -88,38 +83,29 @@ sudo bash setup_swap_zram.sh --help              # 查看帮助
 
 ## 预演模式（--dry-run）
 
-`--dry-run` 可与任意操作组合。所有写操作（创建 Swap 文件、写 systemd 服务、修改 sysctl、卸载删除、BBR 开关）都只打印 `[预演]` 提示而不真正执行，用于变更前确认行为。注意：状态类命令（`--status` / `--verify`）本身是只读的；`--bbr --dry-run` 在内核尚未提供 BBR 时仍会完整展示将执行的操作并给出警告，不会直接失败退出。
+`--dry-run` 可与任意操作组合。所有写操作（创建 Swap 文件、写 systemd 服务、修改 sysctl、卸载删除）都只打印 `[预演]` 提示而不真正执行，用于变更前确认行为。注意：状态类命令（`--status` / `--verify`）本身是只读的。
 
 ## 实时状态面板（--status）
 
-展示内存概况、每个 ZRAM 设备的算法/大小/数据量/压缩后大小/压缩比（需 zramctl 支持 `--bytes`）、Swap 文件使用率、当前内核参数、BBR 状态、服务状态以及配置文件内容。
+展示内存概况、每个 ZRAM 设备的算法/大小/数据量/压缩后大小/压缩比（需 zramctl 支持 `--bytes`）、Swap 文件使用率、当前内核参数、服务状态以及配置文件内容。
 
-## BBR 网络加速
+## 历史版本 BBR 配置的清理
 
-BBR 是独立的网络优化功能，不会随 ZRAM/Swap 配置自动开启，也不会被 `--uninstall` 关闭。按需单独执行：
+BBR 功能已移除，脚本不再提供 `--bbr` / `--no-bbr`，也不会改动 `/etc/sysctl.conf`。如果此前用旧版脚本开启过 BBR，可在服务器上手动关闭：
 
 ```bash
-sudo bash setup_swap_zram.sh --bbr      # 开启
-sudo bash setup_swap_zram.sh --no-bbr   # 关闭
+# 只移除本脚本追加的两行，保留 /etc/sysctl.conf 其余内容
+sudo sed -i '/^net\.core\.default_qdisc=fq$/d; /^net\.ipv4\.tcp_congestion_control=bbr$/d' /etc/sysctl.conf
+sudo rm -f /etc/modules-load.d/tcp_bbr.conf /etc/sysctl.d/99-bbr.conf
+sudo sysctl -w net.ipv4.tcp_congestion_control=cubic
+sudo sysctl -w net.core.default_qdisc=fq_codel
+sudo sysctl -p
+# 确认结果
+sysctl net.ipv4.tcp_available_congestion_control
+lsmod | grep bbr
 ```
 
-开启时脚本会执行与手工配置等价的操作：
-
-- 检测内核是否提供 `bbr` 拥塞控制（不足时尝试 `modprobe tcp_bbr`）；
-- 写入 `/etc/modules-load.d/tcp_bbr.conf`，确保重启后加载模块；
-- 向 `/etc/sysctl.conf` **追加**以下两行（等价于 `echo ... >> /etc/sysctl.conf`）：
-  ```bash
-  echo "net.core.default_qdisc=fq" >> /etc/sysctl.conf
-  echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf
-  ```
-- 执行 `sysctl -p` 立即应用；
-- 输出验证信息：`sysctl net.ipv4.tcp_available_congestion_control` 与 `lsmod | grep bbr`，并校验当前拥塞控制是否真的变为 `bbr`，失败时给出明确错误。
-
-`/etc/sysctl.conf` 是系统文件，脚本**只追加本脚本的两行、绝不覆盖或整体删除**，改动前会备份为 `/etc/sysctl.conf.bak.<时间戳>`；重复执行 `--bbr` 会精确去重，不会累加重复行。
-
-关闭时（`--no-bbr`）只从 `/etc/sysctl.conf` 移除这两行、删除模块加载配置，并把拥塞控制恢复为 `cubic`、队列规则恢复为 `fq_codel`；文件里的其他设置保持不变。旧版本生成的 `/etc/sysctl.d/99-bbr.conf` 也会被自动清理。
-
-BBR 要求 Linux 4.9 及以上内核；`--status` / `--verify` 会显示当前 BBR 状态、可用拥塞控制列表与 `tcp_bbr` 模块加载情况，但未开启 BBR 不会导致验证失败。若 `lsmod` 不可用或 BBR 已内建进内核，脚本会回退读取 `/proc/modules` 并给出提示。
+旧版改动前生成的 `/etc/sysctl.conf.bak.<时间戳>` 备份仍可用于整体恢复。
 
 ## 支持系统
 
@@ -153,10 +139,10 @@ BBR 要求 Linux 4.9 及以上内核；`--status` / `--verify` 会显示当前 B
 | 要求项 | 说明 |
 |--------|------|
 | 操作系统 | Linux（支持 Systemd） |
-| 内核模块 | 支持 ZRAM 模块（主流发行版默认内置）；BBR 需 Linux 4.9+ 与 `tcp_bbr` |
+| 内核模块 | 支持 ZRAM 模块（主流发行版默认内置） |
 | 权限 | root 或 sudo 权限 |
 | 必需工具 | bash、systemctl、modprobe、free、dd、mkswap、swapon、swapoff、sysctl、mkdir、tr、sed |
-| 可选工具 | zramctl（推荐；缺失或过旧时自动回退到 sysfs 方案；支持 `--bytes` 时状态面板显示压缩比）、lsmod（用于 BBR 模块验证，缺失时回退读取 `/proc/modules`） |
+| 可选工具 | zramctl（推荐；缺失或过旧时自动回退到 sysfs 方案；支持 `--bytes` 时状态面板显示压缩比） |
 
 ## 配置策略
 
@@ -176,7 +162,6 @@ BBR 要求 Linux 4.9 及以上内核；`--status` / `--verify` 会显示当前 B
 - **交换内核参数** - `vm.swappiness=100`, `vm.page-cluster=0`, `vm.vfs_cache_pressure=50`（值可在配置文件中覆盖）
 - **配置文件** - `/etc/swap-zram.conf`（安装后生成，可手动编辑）
 - **回滚备份** - `/etc/swap-zram.sysctl.bak`（保存安装前的原始内核参数）
-- **BBR 配置** - 向 `/etc/sysctl.conf` 追加 `net.core.default_qdisc=fq` 与 `net.ipv4.tcp_congestion_control=bbr`，并执行 `sysctl -p`；模块加载配置 `/etc/modules-load.d/tcp_bbr.conf`
 
 ## 安全性说明
 
@@ -187,6 +172,5 @@ BBR 要求 Linux 4.9 及以上内核；`--status` / `--verify` 会显示当前 B
 - 卸载时从 `/etc/swap-zram.sysctl.bak` 恢复原始内核参数，避免调优值残留
 - 配置文件解析只接受数字值并校验范围，忽略注释与空白，避免注入与异常尺寸
 - 生成的 `/usr/local/bin/zram-*.sh` 权限为 `700`，仅 root 可读写执行
-- BBR 配置与 ZRAM/Swap 解耦：`--uninstall` 不会关闭 BBR，需用 `--no-bbr` 单独关闭
-- 修改 `/etc/sysctl.conf` 前备份为 `/etc/sysctl.conf.bak.<时间戳>`；只追加/移除本脚本的两行参数，不覆盖系统原有配置
+- 脚本不改动 `/etc/sysctl.conf`，交换内核参数只写入 `/etc/sysctl.d/99-zram-swap.conf`
 - `--dry-run` 下所有写操作均被拦截，可安全预演变更

@@ -15,14 +15,6 @@ ZRAM_START="/usr/local/bin/zram-start.sh"
 ZRAM_STOP="/usr/local/bin/zram-stop.sh"
 ZRAM_STATE_FILE="/var/run/zram_dev_name"
 FSTAB_BACKUP_PREFIX="/etc/fstab.bak."
-# BBR 参数按常见做法追加到系统主配置 /etc/sysctl.conf，再用 sysctl -p 应用。
-# 注意：/etc/sysctl.conf 是系统文件，只能追加/移除本脚本写入的行，不可整体删除或覆盖。
-BBR_SYSCTL_CONF="/etc/sysctl.conf"
-BBR_LEGACY_SYSCTL_CONF="/etc/sysctl.d/99-bbr.conf"
-BBR_MODULES_CONF="/etc/modules-load.d/tcp_bbr.conf"
-BBR_CONF_BACKUP_PREFIX="/etc/sysctl.conf.bak."
-BBR_QDISC_LINE="net.core.default_qdisc=fq"
-BBR_CC_LINE="net.ipv4.tcp_congestion_control=bbr"
 CONFIG_FILE="/etc/swap-zram.conf"
 SYSCTL_BACKUP="/etc/swap-zram.sysctl.bak"
 # 尺寸上限（MB）= 1TB，防止误输入导致超大 Swap 文件或算术溢出
@@ -295,25 +287,20 @@ usage() {
 选项:
   --auto        自动模式，按推荐值（或配置文件）一键配置
   --verify      检查当前 ZRAM 与 Swap 状态
-  --status      实时状态面板（压缩率、使用率、BBR 等）
+  --status      实时状态面板（压缩率、使用率等）
   --uninstall   卸载所有 ZRAM 与 Swap 配置
-  --bbr         开启 BBR 网络加速
-  --no-bbr      关闭 BBR，恢复默认拥塞控制
   --dry-run     预演模式：只打印将要执行的操作，不实际改动系统
   -y, --yes     与 --uninstall 配合使用，跳过确认提示
   -h, --help    显示本帮助
 
 配置文件: /etc/swap-zram.conf（安装后生成，可手动编辑）
 原始内核参数备份: /etc/swap-zram.sysctl.bak（卸载时自动恢复）
-BBR 参数: /etc/sysctl.conf（--bbr 追加两行后执行 sysctl -p；--no-bbr 仅移除这两行）
 
 示例:
   sudo bash setup_swap_zram.sh --auto
   sudo bash setup_swap_zram.sh --status
   sudo bash setup_swap_zram.sh --auto --dry-run
   sudo bash setup_swap_zram.sh --verify
-  sudo bash setup_swap_zram.sh --bbr
-  sudo bash setup_swap_zram.sh --no-bbr
   sudo bash setup_swap_zram.sh --uninstall --yes
 EOF
 }
@@ -441,226 +428,6 @@ zram_swap_summary() {
 }
 
 # ==========================================
-# BBR 网络加速（独立于 ZRAM/Swap 配置）
-# ==========================================
-bbr_available() {
-    local list
-    list=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null \
-        || cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || true)
-    if printf '%s' "$list" | tr ' ' '\n' | grep -qx bbr; then
-        return 0
-    fi
-    run modprobe tcp_bbr 2>/dev/null || true
-    list=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null \
-        || cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || true)
-    printf '%s' "$list" | tr ' ' '\n' | grep -qx bbr
-}
-
-# 改动 /etc/sysctl.conf 前备份，便于回滚
-backup_sysctl_conf() {
-    local backup="${BBR_CONF_BACKUP_PREFIX}$(date +%Y%m%d%H%M%S)"
-    if $DRY_RUN; then
-        info "  [预演] 备份 ${BBR_SYSCTL_CONF} -> ${backup}"
-        return 0
-    fi
-    [ -f "$BBR_SYSCTL_CONF" ] || return 0
-    if cp -a "$BBR_SYSCTL_CONF" "$backup" 2>/dev/null; then
-        info "🛡️  已备份 ${BBR_SYSCTL_CONF} -> ${backup}"
-    else
-        warn "无法备份 ${BBR_SYSCTL_CONF}，请自行确认配置正确。"
-    fi
-}
-
-# 追加 BBR 参数到 /etc/sysctl.conf 并执行 sysctl -p
-# 用 grep -qxF 精确去重，重复运行不会累加重复行
-append_bbr_sysctl() {
-    local line need_change=false
-    info "⏳ 写入 BBR 参数到 ${BBR_SYSCTL_CONF}..."
-    for line in "$BBR_QDISC_LINE" "$BBR_CC_LINE"; do
-        grep -qxF -- "$line" "$BBR_SYSCTL_CONF" 2>/dev/null || need_change=true
-    done
-
-    if $DRY_RUN; then
-        if $need_change; then
-            backup_sysctl_conf
-            info "  [预演] echo \"${BBR_QDISC_LINE}\" >> ${BBR_SYSCTL_CONF}"
-            info "  [预演] echo \"${BBR_CC_LINE}\" >> ${BBR_SYSCTL_CONF}"
-        else
-            info "  [预演] BBR 参数已存在，无需改动 ${BBR_SYSCTL_CONF}"
-        fi
-        info "  [预演] sysctl -p"
-        return 0
-    fi
-
-    if $need_change; then
-        backup_sysctl_conf
-        ensure_trailing_newline "$BBR_SYSCTL_CONF"
-        for line in "$BBR_QDISC_LINE" "$BBR_CC_LINE"; do
-            if grep -qxF -- "$line" "$BBR_SYSCTL_CONF" 2>/dev/null; then
-                info "  ↪️  已存在，跳过: ${line}"
-            else
-                printf '%s\n' "$line" >> "$BBR_SYSCTL_CONF" \
-                    || die "追加 BBR 参数到 ${BBR_SYSCTL_CONF} 失败。"
-                info "  ➕ ${line}"
-            fi
-        done
-    else
-        info "  ℹ️  BBR 参数已存在，无需改动 ${BBR_SYSCTL_CONF}。"
-    fi
-
-    info "⏳ 执行 sysctl -p..."
-    if ! sysctl -p >/dev/null 2>&1; then
-        warn "sysctl -p 执行失败，请检查 ${BBR_SYSCTL_CONF} 中的参数是否合法。"
-    fi
-}
-
-# 从 /etc/sysctl.conf 移除本脚本追加的 BBR 参数行（保留文件其余内容）
-remove_bbr_sysctl() {
-    info "⏳ 从 ${BBR_SYSCTL_CONF} 移除 BBR 参数..."
-    if $DRY_RUN; then
-        info "  [预演] 从 ${BBR_SYSCTL_CONF} 移除 ${BBR_QDISC_LINE}"
-        info "  [预演] 从 ${BBR_SYSCTL_CONF} 移除 ${BBR_CC_LINE}"
-        return 0
-    fi
-    [ -f "$BBR_SYSCTL_CONF" ] || return 0
-    if ! grep -qxF -e "$BBR_QDISC_LINE" -e "$BBR_CC_LINE" "$BBR_SYSCTL_CONF" 2>/dev/null; then
-        info "  ℹ️  ${BBR_SYSCTL_CONF} 中没有本脚本写入的 BBR 参数。"
-        return 0
-    fi
-    backup_sysctl_conf
-    local tmp_file="${BBR_SYSCTL_CONF}.tmp.$$"
-    awk -v a="$BBR_QDISC_LINE" -v b="$BBR_CC_LINE" \
-        '$0 != a && $0 != b { print }' "$BBR_SYSCTL_CONF" > "$tmp_file" \
-        || die "处理 ${BBR_SYSCTL_CONF} 失败。"
-    cat "$tmp_file" > "$BBR_SYSCTL_CONF" || die "写回 ${BBR_SYSCTL_CONF} 失败。"
-    rm -f "$tmp_file"
-    info "  🗑️  已移除 BBR 参数行，${BBR_SYSCTL_CONF} 其余内容保持不变。"
-}
-
-# 打印 BBR 生效诊断信息：可用拥塞控制与已加载的 bbr 模块（只读）
-bbr_verify_details() {
-    if $DRY_RUN; then
-        info "  [预演] sysctl net.ipv4.tcp_available_congestion_control"
-        info "  [预演] lsmod | grep bbr"
-        return 0
-    fi
-    info ""
-    info "▶ 可用拥塞控制 (sysctl net.ipv4.tcp_available_congestion_control)"
-    sysctl net.ipv4.tcp_available_congestion_control 2>/dev/null | sed 's/^/  /' \
-        || warn "无法读取 net.ipv4.tcp_available_congestion_control。"
-    info ""
-    info "▶ BBR 内核模块 (lsmod | grep bbr)"
-    local loaded=""
-    if command -v lsmod >/dev/null 2>&1; then
-        loaded=$(lsmod | grep -i bbr || true)
-    fi
-    [ -z "$loaded" ] && loaded=$(grep -i '^tcp_bbr' /proc/modules 2>/dev/null || true)
-    if [ -n "$loaded" ]; then
-        printf '%s\n' "$loaded" | sed 's/^/  ✅ /'
-    else
-        info "  ℹ️  未在 lsmod 中检测到 bbr 模块（BBR 也可能已内建进内核）。"
-    fi
-}
-
-enable_bbr() {
-    info ""
-    info "=========================================="
-    info "  开启 BBR 网络加速"
-    info "=========================================="
-
-    if ! bbr_available; then
-        if $DRY_RUN; then
-            warn "当前内核未检测到 BBR；预演模式仍继续展示将要执行的操作。"
-        else
-            die "当前内核不支持 BBR（需 Linux 4.9+ 且包含 tcp_bbr 模块）。"
-        fi
-    fi
-
-    # 清理旧版本生成的独立配置文件，避免与 /etc/sysctl.conf 中的参数冲突
-    if [ -f "$BBR_LEGACY_SYSCTL_CONF" ] || $DRY_RUN; then
-        info "🗑️ 清理旧版配置 ${BBR_LEGACY_SYSCTL_CONF}..."
-        remove_file "$BBR_LEGACY_SYSCTL_CONF"
-    fi
-
-    if $DRY_RUN; then
-        info "  [预演] 创建目录: /etc/modules-load.d"
-    else
-        mkdir -p /etc/modules-load.d || die "创建 /etc/modules-load.d 失败。"
-    fi
-    printf 'tcp_bbr\n' | write_file "$BBR_MODULES_CONF"
-
-    run modprobe tcp_bbr 2>/dev/null || true
-    append_bbr_sysctl
-
-    if $DRY_RUN; then
-        bbr_verify_details
-        info "  [预演] BBR 开启流程结束"
-        return 0
-    fi
-
-    local current qdisc
-    current=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)
-    qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || true)
-    if [ "$current" != "bbr" ]; then
-        die "BBR 开启失败，当前拥塞控制为 '${current}'。请检查内核与权限。"
-    fi
-    info "✅ BBR 已开启并生效（拥塞控制: ${current}, 队列: ${qdisc}）。"
-    info "💡 参数已追加到 ${BBR_SYSCTL_CONF}，模块持久化于 ${BBR_MODULES_CONF}。"
-    bbr_verify_details
-}
-
-disable_bbr() {
-    info ""
-    info "=========================================="
-    info "  关闭 BBR 网络加速"
-    info "=========================================="
-
-    # /etc/sysctl.conf 是系统文件，只移除本脚本追加的两行，绝不整体删除
-    remove_bbr_sysctl
-    remove_file "$BBR_LEGACY_SYSCTL_CONF" "$BBR_MODULES_CONF"
-    if $DRY_RUN; then
-        info "  [预演] sysctl -w net.ipv4.tcp_congestion_control=cubic"
-        info "  [预演] sysctl -w net.core.default_qdisc=fq_codel"
-        info "  [预演] sysctl -p"
-        bbr_verify_details
-        return 0
-    fi
-    sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || warn "恢复拥塞控制失败，请手动检查。"
-    sysctl -w net.core.default_qdisc=fq_codel >/dev/null 2>&1 || warn "恢复队列规则失败，请手动检查。"
-    sysctl -p >/dev/null 2>&1 || true
-
-    local current qdisc
-    current=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)
-    qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || true)
-    if [ "$current" != "bbr" ]; then
-        info "✅ BBR 已关闭（拥塞控制: ${current}, 队列: ${qdisc}）。"
-    else
-        warn "BBR 仍显示为当前拥塞控制，可能需要重启网络或系统。"
-    fi
-}
-
-bbr_status_line() {
-    local current qdisc avail
-    current=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "未知")
-    qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "未知")
-    if [ "$current" = "bbr" ]; then
-        info "  ✅ BBR 已启用 (拥塞控制: ${current}, 队列: ${qdisc})"
-    else
-        info "  ℹ️  BBR 未启用 (拥塞控制: ${current}, 队列: ${qdisc})"
-    fi
-    avail=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null \
-        || cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || true)
-    [ -n "$avail" ] && info "  ℹ️  可用拥塞控制: ${avail}"
-    if command -v lsmod >/dev/null 2>&1 && lsmod | grep -qi bbr; then
-        info "  ✅ tcp_bbr 模块已加载 (lsmod)"
-    elif grep -qi '^tcp_bbr' /proc/modules 2>/dev/null; then
-        info "  ✅ tcp_bbr 模块已加载 (/proc/modules)"
-    else
-        info "  ℹ️  lsmod 未见 tcp_bbr（可能已内建进内核）"
-    fi
-}
-
-# ==========================================
 # 实时状态面板
 # ==========================================
 status_panel() {
@@ -717,10 +484,6 @@ status_panel() {
     for key in vm.swappiness vm.page-cluster vm.vfs_cache_pressure; do
         info "  ${key} = $(sysctl -n "$key" 2>/dev/null || echo "未知")"
     done
-
-    info ""
-    info "▶ BBR 网络加速"
-    bbr_status_line
 
     info ""
     info "▶ ZRAM 开机自启服务"
@@ -829,8 +592,6 @@ uninstall() {
     info "=========================================="
     if $DRY_RUN; then
         warn "预演模式：以上操作均未实际执行。"
-    else
-        info "💡 提示: BBR 为独立功能，如需关闭请执行: sudo bash $0 --no-bbr"
     fi
     info ""
     swapon --show 2>/dev/null || info "当前无已启用的 Swap。"
@@ -908,10 +669,6 @@ verify() {
     fi
 
     info ""
-    info "▶ BBR 网络加速"
-    bbr_status_line
-
-    info ""
     info "▶ Swap 总览"
     local total_swap used_swap
     total_swap=$(free -m | awk '/^Swap:/{printf "%.1f", $2/1024}')
@@ -947,9 +704,7 @@ while [ "$#" -gt 0 ]; do
         --auto)      ACTION=1 ;;
         --verify)    ACTION=3 ;;
         --uninstall) ACTION=4 ;;
-        --bbr)       ACTION=5 ;;
-        --no-bbr)    ACTION=6 ;;
-        --status)    ACTION=7 ;;
+        --status)    ACTION=5 ;;
         --dry-run)   DRY_RUN=true ;;
         -y|--yes)    ASSUME_YES=true ;;
         -h|--help)   usage; exit 0 ;;
@@ -1030,17 +785,15 @@ fi
 if [ -z "$ACTION" ]; then
     info ""
     info "=========================================="
-    info "  Linux ZRAM + Swap + BBR 管理脚本"
+    info "  Linux ZRAM + Swap 管理脚本"
     info "=========================================="
     info "  1) 自动模式（使用推荐值/配置文件，一键配置）"
     info "  2) 自定义配置（手动输入大小）"
     info "  3) 验证配置（检查当前状态）"
     info "  4) 删除卸载（清除 ZRAM/Swap 配置并恢复内核参数）"
-    info "  5) 开启 BBR 网络加速"
-    info "  6) 关闭 BBR 网络加速"
-    info "  7) 实时状态面板（压缩率/使用率/BBR）"
+    info "  5) 实时状态面板（压缩率/使用率）"
     info "=========================================="
-    read -r -p "请选择操作 (1/2/3/4/5/6/7): " ACTION
+    read -r -p "请选择操作 (1/2/3/4/5): " ACTION
     if [ -z "$ACTION" ]; then
         ACTION=1
         info "（未输入，默认使用自动模式）"
@@ -1048,16 +801,8 @@ if [ -z "$ACTION" ]; then
 fi
 
 case "$ACTION" in
-    7)
-        status_panel
-        exit 0
-        ;;
     5)
-        enable_bbr
-        exit 0
-        ;;
-    6)
-        disable_bbr
+        status_panel
         exit 0
         ;;
     4)
@@ -1121,7 +866,7 @@ case "$ACTION" in
         info ""
         ;;
     *)
-        error "无效选择: '${ACTION}'（可选 1/2/3/4/5/6/7）"
+        error "无效选择: '${ACTION}'（可选 1/2/3/4/5）"
         usage >&2
         exit 1
         ;;
